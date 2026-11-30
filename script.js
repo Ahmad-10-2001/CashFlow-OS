@@ -3161,10 +3161,10 @@
      const otherAccs = pickableAccounts().filter((a) => a.id !== defAcc);
      const options = [
        { value: 'ledger:' + defAcc, kind: 'primary',
-         label: 'Record ' + formatMoney(d.amount) + ' in ' + accountName(defAcc) }
+         label: 'Record ' + formatMoney(d.amount) + ' ' + (d.type === 'receive' ? 'into ' : 'out of ') + accountName(defAcc) }
      ].concat(otherAccs.map((a) => ({
        value: 'ledger:' + a.id,
-       label: 'Record in ' + accountName(a.id) + ' instead'
+       label: 'Record ' + (d.type === 'receive' ? 'into ' : 'out of ') + accountName(a.id) + ' instead'
      })));
      options.push({ value: 'record', label: 'Only close the record (no money moves)' });
      const choice = await askChoice(
@@ -3196,10 +3196,10 @@
      const otherAccs = pickableAccounts().filter((a) => a.id !== defAcc);
      const options = [
        { value: 'ledger:' + defAcc, kind: 'primary',
-         label: 'Record ' + formatMoney(g.total) + ' in ' + accountName(defAcc) }
+         label: 'Record ' + formatMoney(g.total) + ' ' + (g.type === 'receive' ? 'into ' : 'out of ') + accountName(defAcc) }
      ].concat(otherAccs.map((a) => ({
        value: 'ledger:' + a.id,
-       label: 'Record in ' + accountName(a.id) + ' instead'
+       label: 'Record ' + (g.type === 'receive' ? 'into ' : 'out of ') + accountName(a.id) + ' instead'
      })));
      options.push({ value: 'record', label: 'Only close the records (no money moves)' });
      const choice = await askChoice(
@@ -5911,7 +5911,7 @@
          ),
          h('div', { class: 'udhaar-box i-owe' },
            h('div', { class: 'udhaar-box-label' }, 'I owe'),
-           h('div', { class: 'udhaar-box-value' }, formatMoney(u.pay))
+           h('div', { class: 'udhaar-box-value' }, formatMoney(-u.pay))
          )
        )
      ];
@@ -5958,7 +5958,7 @@
              h('summary', { class: 'debt-parts-title' }, 'Details — ' + g.list.length + ' entries'),
              g.list.map((r) => h('div', { class: 'debt-part' },
                h('div', { class: 'debt-part-head' },
-                 h('span', {}, formatMoney(r.amount)),
+                 h('span', {}, (r.type === 'receive' ? '+' : '−') + ' ' + formatMoney(r.amount)),
                  h('span', { class: 'debt-part-date' }, formatDate(r.date))),
                r.note ? h('div', { class: 'debt-detail' }, r.note) : null,
                h('div', { class: 'debt-actions' },
@@ -6681,6 +6681,12 @@
          // beside the picker exactly when that category is picked.
          const pf = document.querySelector('[data-pending-person="' + e.target.dataset.pendingCat + '"]');
          if (pf) pf.hidden = String(e.target.value).toLowerCase() !== 'udhaar';
+         // Remember a deliberate change on the control itself. Without this,
+         // switching away from a remembered 'Udhaar' to 'Other' falls back to
+         // memory at approval time and the Udhaar name rule fires on a row the
+         // user just filed as something else. The picker element dies with the
+         // row, so no stale ids leak across re-renders.
+         e.target.dataset.pendingCatTouched = '1';
          return;
        }
        if (e.target.dataset && e.target.dataset.pendingSplit) {
@@ -7846,7 +7852,11 @@
      // means a deliberate Other lands back on Other through emailCategory.
      const el = pendingControl(txId, 'pending-cat');
      const picked = el && typeof el.value === 'string' ? el.value : '';
-     if (picked && picked.toLowerCase() !== 'other' && findCategory(picked)) return findCategory(picked);
+     // A user-changed 'Other' is a real choice, not an untouched default: it
+     // must beat the remembered category (which is what made the row open on
+     // Udhaar in the first place).
+     const touched = !!(el && el.dataset && el.dataset.pendingCatTouched === '1');
+     if (picked && findCategory(picked) && (touched || picked.toLowerCase() !== 'other')) return findCategory(picked);
      const tx = (pendingTransactions || []).find((t) => t.id === txId);
      const remembered = tx && pendingRememberedCategory(tx);
      if (remembered) return remembered;
@@ -8025,13 +8035,16 @@
      const groups = [];
      const seen = new Map();
      for (const d of (state.debts || []).filter((x) => !x.settled)) {
-       const key = (d.type === 'give' ? 'g|' : 'r|') + String(d.person || '').trim().toLowerCase();
+       // Debts are stored as 'pay' (I owe) or 'receive' (they owe me): group with
+        // the SAME word so an 'I owe' entry is not filed as 'receive' and shown
+        // with a + sign / green tint.
+        const key = (d.type === 'pay' ? 'g|' : 'r|') + String(d.person || '').trim().toLowerCase();
        const g = seen.get(key);
        if (g) {
          g.list.push(d);
          g.total = round2(g.total + (toPositiveNumber(d.amount) || 0));
        } else {
-         const fresh = { key, person: d.person, type: d.type === 'give' ? 'give' : 'receive', total: toPositiveNumber(d.amount) || 0, list: [d] };
+         const fresh = { key, person: d.person, type: d.type === 'pay' ? 'pay' : 'receive', total: toPositiveNumber(d.amount) || 0, list: [d] };
          seen.set(key, fresh);
          groups.push(fresh);
        }
@@ -8252,9 +8265,14 @@
        // always did, and only filled split rows or an explicit Udhaar pick
        // change the meaning. A plain Udhaar pick becomes one 'they owe me'
        // record for the whole amount — the person named beside the category.
-       const udhaarDirect = tx.type !== 'income' && chosenCat === 'Udhaar' && !splitUsed;
+       const personEl = pendingControl(txId, 'pending-person');
+       // The name rule belongs to the visible field only. If the field is
+       // hidden (the picker is no longer on Udhaar), never demand a name and
+       // never create an udhaar record, even if a stale category says Udhaar.
+       const personVisible = !!(personEl && !personEl.hidden);
+       const udhaarDirect = tx.type !== 'income' && chosenCat === 'Udhaar' && !splitUsed && personVisible;
        const udhaarPerson = udhaarDirect
-         ? cleanText((pendingControl(txId, 'pending-person') || {}).value, NAME_LIMIT)
+         ? cleanText(personEl.value, NAME_LIMIT)
          : '';
        if (udhaarDirect && !udhaarPerson) {
          toast('Type who this udhaar is with — the name field beside the category');
