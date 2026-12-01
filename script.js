@@ -1594,12 +1594,17 @@
    function accountTint(kind) { return ACCOUNT_TINT[kind] || ACCOUNT_TINT_FALLBACK; }
    
    /** Running balance of one account, over the whole ledger.
-    *  opening + income in − expense out + transfers in − transfers out. */
-   function accountBalance(id) {
+   *  opening + income in − expense out + transfers in − transfers out.
+   *  Pass `asOf` (Date) for the balance at that point in time — used for
+   *  "what was I left with at the end of last month?" without re-inventing the
+   *  math. It is still capped at today, so future-dated money never counts. */
+   function accountBalance(id, asOf) {
      let bal = 0;
+     const cap = endOfToday();
+     const stop = asOf ? (asOf < cap ? asOf : cap) : cap;
      for (const t of state.transactions) {
        const d = new Date(t.date);
-       if (Number.isNaN(d.getTime()) || d > endOfToday()) continue;   // future-dated money is not in the bank yet
+       if (Number.isNaN(d.getTime()) || d > stop) continue;   // future-dated money is not in the bank yet
        if (t.type === 'transfer') {
          if (t.toAccountId === id) bal += t.amount;
          if (t.accountId === id) bal -= t.amount;
@@ -1612,11 +1617,12 @@
      return round2(bal);
    }
    
-   /** Balance of every account, plus the grand total. */
-   function allAccountBalances() {
+   /** Balance of every account, plus the grand total. Pass `asOf` for a
+    *  point-in-time snapshot (e.g. the last day of last month). */
+   function allAccountBalances(asOf) {
      const rows = state.accounts.map((a) => ({
        account: a,
-       balance: accountBalance(a.id)
+       balance: accountBalance(a.id, asOf)
      }));
      const total = round2(rows.reduce((s, r) => s + r.balance, 0));
      return { rows, total };
@@ -5467,23 +5473,28 @@
      $('totalIncome').textContent = formatMoney(all.income);
      $('totalExpense').textContent = formatMoney(all.expense);
    
-     // Last month's figure in the same row: answers "purani amount kitni thi"
-     // without leaving Home. This month's flow is above it; this one is last
-     // month's net (income minus expense), under a generic label — no month name
-     // on display. When last month holds nothing, the card hides itself instead
-     // of showing a meaningless zero.
+     // Last month's figure in the same row: answers "what was I left with?"
+     // without leaving Home. Deliberately the closing balance of last month —
+     // opening balances plus every entry dated up to its final day — not last
+     // month's income-minus-expense: a month can spend more than it earns while
+     // a healthy balance sits untouched, and a net figure then reads negative
+     // even though the money is still there. Being ledger-derived, an entry
+     // added later but dated last month still moves this figure the same way it
+     // moves today's balance. The card hides only when there is truly nothing
+     // to report (no last-month traffic and nothing carried in).
      try {
        const prev = previousPeriod(per);
        const pb = periodBoundsOf(prev);
        const pt = ledgerTotals(pb.start, pb.end);
+       const prevBal = allAccountBalances(pb.end).total;
        const card = $('prevCard');
-       const empty = !(pt.income > 0 || pt.expense > 0);
+       const empty = !(pt.income > 0 || pt.expense > 0 || prevBal !== 0);
        if (card) card.hidden = empty;
        if (!empty) {
          const pval = $('totalPrev');
          if (pval) {
-           pval.textContent = formatMoney(round2(pt.income - pt.expense), { signed: true });
-           pval.title = 'In ' + formatMoney(pt.income) + ' · out ' + formatMoney(pt.expense);
+           pval.textContent = formatMoney(prevBal);
+           pval.title = 'Balance at the end of last month · in ' + formatMoney(pt.income) + ' · out ' + formatMoney(pt.expense);
          }
        }
      } catch (err) { /* a bad date must never blank the whole card */ }
