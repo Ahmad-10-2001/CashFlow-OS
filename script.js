@@ -61,15 +61,27 @@
       of missed prayers (5 × 365 × 55 ≈ 100k) and keeps every arithmetic step
       inside safe integer range. */
    const QAZA_COUNT_MAX = 100000;
-   /* How long the "aaj ki namazen" daily ticks are kept once the day has
-      rolled up into recent qaza. 60 days of history is enough to back-fill a
-      forgotten day — anything older is too stale to correct and would only
-      bloat storage. */   const QAZA_DAILY_KEEP_DAYS = 60;
+   /* Daily checklist entries are kept at ANY age until the rollup
+      consumes them (see maybeRollupDailyQaza). An earlier 60-day prune
+      silently discarded entries before they ever rolled when the app
+      stayed closed longer than that — a day the user ticked and then
+      did not open the app for two months lost its unticked prayers
+      forever. Past entries are transient (the rollup deletes each one
+      as it counts it), so keeping them costs a few bytes per seen day
+      and loses nothing. */
    /* Day memory of recent qaza: how many dated misses are kept per prayer
-      (newest first). One calendar day can carry two misses through separate
-      paths (daily rollup plus a manual tap), so the memory tracks EVENTS,
-      one line each, not unique days. */
-   const QAZA_DAYS_MAX = 400;   
+      (newest first). A prayer happens at most once a day, so one calendar
+      day can carry at most one dated miss per prayer — that is 5 farz (6
+      with Witr) per day in total, never two Fajrs on the same date. Every
+      writer (manual tap, daily rollup, the repair pass) upholds that, and
+      the repair pass spreads any duplicates left behind by older builds
+      over the preceding free days instead of stacking them on one date. */
+   const QAZA_DAYS_MAX = 400;
+   /* How far back a manual "+ Missed" tap may walk looking for the most
+      recent day that prayer has not already been counted on. ~11 years:
+      far beyond any real back-fill done one tap at a time (bulk history
+      belongs in "Set backlog"), but bounded so the walk always ends. */
+   const QAZA_MANUAL_LOOKBACK_DAYS = 4000;
    /* Seeded accounts. These are only a starting point — every account can be
       renamed, added, archived or deleted from the Accounts tab, so nothing about
       the app is hard-wired to this list. The ids are fixed on purpose: a v3 file
@@ -590,7 +602,9 @@
      const backlog = Object.create(null);
      const recent = Object.create(null);
      for (const p of QAZA_PRAYERS) { backlog[p] = 0; recent[p] = 0; }
-     return { backlog, recent, daily: Object.create(null), recentDays: Object.create(null), log: [] };
+     // rollupThrough: catch-up watermark — the last day the rollup has
+     // fully processed. Null until the first rollup sets it (see there).
+     return { backlog, recent, daily: Object.create(null), recentDays: Object.create(null), log: [], rollupThrough: null };
    }
    
    function blankState() {
@@ -926,19 +940,16 @@
        qaza.recent[p] = clampCount(rawRecent[p]);
      }
      // Daily ticks: keyed by YYYY-MM-DD, each value is an array of prayer
-     // names prayed on time that day. Only valid day keys are kept, and only
-     // the last QAZA_DAILY_KEEP_DAYS worth — older ones are dropped so this
-     // map can never bloat the synced prefs document.
+     // names prayed on time that day. Only valid day keys are kept — at
+     // EVERY age. Dropping entries older than a window here (as this
+     // used to) deleted a past day's checklist on load, before the
+     // rollup ever got to count its unticked prayers: after a >60-day
+     // gap those prayers were lost silently. The rollup consumes past
+     // entries on the next boot and deletes them itself.
      const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
      const rawDaily = isObject(rawQaza.daily) ? rawQaza.daily : {};
-     const cutoff = (() => {
-       const d = new Date();
-       d.setDate(d.getDate() - QAZA_DAILY_KEEP_DAYS);
-       return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
-     })();
      for (const date of Object.keys(rawDaily)) {
        if (!DAY_RE.test(date)) { note('skipped a qaza daily tick with an unreadable date'); continue; }
-       if (date < cutoff) continue;
        const arr = Array.isArray(rawDaily[date]) ? rawDaily[date] : [];
        const kept = [];
        for (const p of arr) {
@@ -953,16 +964,33 @@
          const d = new Date();
          return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
        })();
+     // Rollup catch-up watermark (see maybeRollupDailyQaza): the last
+     // fully-processed day. Invalid/absent stays null here; the first
+     // rollup migrates it (amnesty: yesterday, so pre-upgrade unseen
+     // days are not retro-counted over existing history).
+     qaza.rollupThrough = DAY_RE.test(String(rawQaza.rollupThrough || '')) ? rawQaza.rollupThrough : null;
      // Day memory of recent qaza: per prayer, a newest-first list of the
      // calendar days each recent miss belongs to (rolled-up days carry their
-     // own date, manual taps carry today). Malformed entries are dropped and
-     // each list is capped, so one corrupt export cannot bloat storage.
+     // own date; manual taps carry the most recent uncounted past day).
+     // Malformed entries are dropped and each list is capped, so one
+     // corrupt export cannot bloat storage.
      const rawRecentDays = isObject(rawQaza.recentDays) ? rawQaza.recentDays : {};
      for (const p of QAZA_PRAYERS) {
        const arr = Array.isArray(rawRecentDays[p]) ? rawRecentDays[p] : [];
        if (arr.length > QAZA_DAYS_MAX) note('kept only the newest ' + QAZA_DAYS_MAX + ' day marks for ' + p);
        const keptDays = arr.filter((d) => typeof d === 'string' && DAY_RE.test(d)).slice(0, QAZA_DAYS_MAX);
        if (keptDays.length) qaza.recentDays[p] = keptDays;
+     }
+     // One miss per prayer per day (see qazaNormalizeRecentDays): older
+     // builds stacked repeated "+ Missed" taps on a single date — often
+     // today. Spread those surplus marks over the preceding free days,
+     // keeping the count, so an imported/synced document lands valid.
+     {
+       const before = JSON.stringify(qaza.recentDays);
+       qazaNormalizeRecentDays(qaza);
+       if (JSON.stringify(qaza.recentDays) !== before) {
+         note('spread duplicate qaza day marks (same prayer counted twice on one day) over earlier days');
+       }
      }
      // Action log: capped at QAZA_LOG_LIMIT, newest first on disk. A kind must     // be one of the three we write; a bucket is either 'recent' or 'backlog';
      // amounts clamp into range.
@@ -1407,6 +1435,11 @@
    
    /** Persist, then render. Reports quota failures instead of losing data silently. */
    function save() {
+     // Daily qaza rollup rides every save (and init): a page left open across
+     // midnight converts yesterday's unticked prayers on the next edit,
+     // instead of waiting for a reload. Idempotent and quiet; guarded so a
+     // rollup hiccup can never take the save itself down with it.
+     try { maybeRollupDailyQaza(); } catch (err) { /* qaza must never block a save */ }
      // Stamp any changed records FIRST, so the sync timestamp is part of what
      // gets written to disk. Doing it after the write would leave the stamp only
      // in memory, and a reload would lose it.
@@ -3839,17 +3872,120 @@
         baad me).
       • recent  — grows one at a time whenever a daily tick rolls up
         with the prayer unmarked (end-of-day rollup, see below), or
-        when the user manually taps "+ Miss ho gayi".
+        when the user manually taps "+ Missed". A manual tap is pinned
+        to the most recent PAST day that prayer is not already counted
+        on — yesterday first, then the day before, and so on. It never
+        lands on today (the checklist owns today) and never twice on
+        the same date: a prayer occurs once a day, so a day carries at
+        most 5 farz misses (6 with Witr) in total.
 
       The daily tick map keeps today's (and yesterday's, until it rolls)
-      checklist of prayed-on-time prayers. Rollup is lazy: it runs on
-      every save() and on init(), takes any day whose date is strictly
-      less than today's local date, and adds its unticked prayers to
-      recent. A day never seen (user did not open the app that day) is
-      left alone — nothing is auto-added without an explicit tick,
-      otherwise a four-day vacation would silently claim 20 missed
-      prayers.
+      checklist of prayed-on-time prayers. Rollup is lazy but COMPLETE:
+      it runs on init(), on every save(), and when a page left open
+      across midnight is refocused (qazaDayRolloverCheck). For every
+      day strictly before today it does two things. (a) Any checklist
+      entry, at ANY age, rolls its unticked prayers into recent and is
+      deleted — entries are never pruned before rolling, so a long gap
+      between opens loses nothing. (b) Days with no checklist at all —
+      the app was not opened that day, or was opened but nothing was
+      ticked (an entry is only created by the first tick) — are caught
+      up from the rollupThrough watermark: every unprocessed day up to
+      yesterday counts all six prayers missed (Witr from witrFrom),
+      then the watermark advances to yesterday. So a day away from the
+      app becomes qaza on the next open however long the gap, instead
+      of depending on the app having been opened and ticked that day.
+      Data from before the watermark existed migrates with amnesty
+      (watermark starts at yesterday): unseen days before the upgrade
+      are not retro-counted over existing history — only pending
+      checklist entries roll — and the watermark never moves backwards
+      if the device clock does.
       ============================================================ */
+
+   const QAZA_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+   /** Shift a YYYY-MM-DD stamp by whole days. Noon-anchored so a DST
+    *  transition at midnight can never skip or double a date. Null when
+    *  the stamp is unreadable. */
+   function qazaShiftDay(day, delta) {
+     if (typeof day !== 'string' || !QAZA_DAY_RE.test(day)) return null;
+     const d = new Date(Number(day.slice(0, 4)), Number(day.slice(5, 7)) - 1, Number(day.slice(8, 10)), 12);
+     if (Number.isNaN(d.getTime())) return null;
+     const s = addDays(d, delta);
+     return s.getFullYear() + '-' + pad2(s.getMonth() + 1) + '-' + pad2(s.getDate());
+   }
+
+   /** "Sun, Dec 27, 2026" for a YYYY-MM-DD stamp — the same wording the
+    *  "Which Day Was Missed" card uses, so a tap and its row read alike. */
+   function qazaDayLabel(day) {
+     const dt = new Date(day + 'T12:00');
+     return Number.isNaN(dt.getTime()) ? String(day)
+       : dt.toLocaleDateString('en-US', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+   }
+
+   /** Walk backwards from startDay (inclusive) to the first day that is
+    *  neither already counted for this prayer (in `used`) nor still
+    *  sitting in the daily checklist map. A day with a checklist entry is
+    *  spoken for: ticked prayers were prayed on time that day, unticked
+    *  ones will be counted by the rollup — assigning a manual miss to
+    *  either would double-count the date. Null when the bounded walk
+    *  (QAZA_MANUAL_LOOKBACK_DAYS) finds no free day. */
+   function qazaFindFreeDay(q, used, startDay) {
+     let candidate = startDay;
+     for (let steps = 0; steps < QAZA_MANUAL_LOOKBACK_DAYS && candidate; steps++) {
+       const pendingDaily = !!(q && isObject(q.daily) && Object.prototype.hasOwnProperty.call(q.daily, candidate));
+       if (!used.has(candidate) && !pendingDaily) return candidate;
+       candidate = qazaShiftDay(candidate, -1);
+     }
+     return null;
+   }
+
+   /** The day the next manual "+ Missed" tap for this prayer belongs to:
+    *  the most recent PAST day (never today — today is the checklist's
+    *  job, and its unticked prayers roll up tonight) that this prayer has
+    *  not already been counted on. Tapping twice therefore means the
+    *  last two days, not the same day twice. */
+   function qazaNextMissedDay(q, prayer) {
+     const used = new Set(Array.isArray(q.recentDays[prayer]) ? q.recentDays[prayer] : []);
+     return qazaFindFreeDay(q, used, qazaShiftDay(localDateStamp(), -1));
+   }
+
+   /** Enforce the day-memory invariants on a qaza object, in place:
+    *  valid dates only, newest-first, at most one miss per prayer per
+    *  calendar day, never today or the future, and no more dated marks
+    *  than the recent count they belong to. Marks a count cannot stand
+    *  for (leftovers of a payback from before day-forgetting) drop from
+    *  the NEWEST end — payback takes the newest miss first, so the
+    *  outstanding marks are the older tail. Surplus duplicates (older
+    *  builds stacked repeated manual taps on a single date, usually
+    *  today) are spread over the preceding free days with the count
+    *  kept: the taps meant "the last N days", only the dates were wrong.
+    *  Idempotent, and safe to run inside qazaData() — every writer
+    *  keeps count and marks level before the next qazaData() call. */
+   function qazaNormalizeRecentDays(q) {
+     if (!q || !isObject(q.recentDays) || !isObject(q.recent)) return;
+     const today = localDateStamp();
+     for (const p of QAZA_PRAYERS) {
+       const target = Math.max(0, Math.min(QAZA_COUNT_MAX, Math.floor(Number(q.recent[p]) || 0)));
+       const raw = Array.isArray(q.recentDays[p]) ? q.recentDays[p] : [];
+       let days = raw.filter((d) => typeof d === 'string' && QAZA_DAY_RE.test(d));
+       days.sort().reverse();
+       if (!target) { if (raw.length) q.recentDays[p] = []; continue; }
+       if (days.length > target) days = days.slice(-target);
+       const used = new Set();
+       const out = [];
+       for (const d of days) {
+         let assigned = d;
+         if (assigned >= today || used.has(assigned)) {
+           assigned = qazaFindFreeDay(q, used, qazaShiftDay(assigned >= today ? today : assigned, -1));
+         }
+         if (!assigned) continue;
+         used.add(assigned);
+         out.push(assigned);
+       }
+       out.sort().reverse();
+       q.recentDays[p] = out.slice(0, QAZA_DAYS_MAX);
+     }
+   }
 
    function qazaData() {
      if (!state.settings) state.settings = {};
@@ -3861,19 +3997,15 @@
      if (!q.daily) q.daily = Object.create(null);
      if (!q.recentDays) q.recentDays = Object.create(null);
      if (typeof q.witrFrom !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(q.witrFrom)) q.witrFrom = localDateStamp();
+     if (typeof q.rollupThrough !== 'string' || !QAZA_DAY_RE.test(q.rollupThrough)) q.rollupThrough = null;
      if (!Array.isArray(q.log)) q.log = [];     for (const p of QAZA_PRAYERS) {       if (typeof q.backlog[p] !== 'number') q.backlog[p] = 0;
        if (typeof q.recent[p] !== 'number') q.recent[p] = 0;
-       // Day memory stays level with the count: one remembered day per
-       // recent miss, newest first. A longer list means days left behind
-       // by a payback that predates the day-forgetting — they would render
-       // as phantom days in the "which day was missed" card. The days that
-       // survive are the tail (the oldest misses), because payback takes
-       // the newest miss first.
-       const days = Array.isArray(q.recentDays[p]) ? q.recentDays[p] : [];
-       if (days.length > q.recent[p]) {
-         q.recentDays[p] = q.recent[p] > 0 ? days.slice(-q.recent[p]) : [];
-       }
      }
+     // Day memory stays level with the count (one remembered day per
+     // recent miss, newest first) and one-per-prayer-per-day — see
+     // qazaNormalizeRecentDays. It runs here so every reader and writer
+     // sees the same valid list, imported/synced data included.
+     qazaNormalizeRecentDays(q);
      return q;
    }
 
@@ -3884,14 +4016,21 @@
      if (q.log.length > QAZA_LOG_LIMIT) q.log.length = QAZA_LOG_LIMIT;
    }
 
-   /** +1 to recent for a prayer (manual "miss ho gayi" tap). */
+   /** +1 to recent for a prayer (manual "+ Missed" tap). The miss is
+    *  pinned to the most recent past day this prayer is not already
+    *  counted on (qazaNextMissedDay): the first tap adds yesterday, the
+    *  next tap the day before that, and so on — never today (the daily
+    *  checklist owns today and rolls its unticked prayers up tonight),
+    *  and never a second miss for a date already counted. */
    function addQazaMissed(prayer) {
      if (QAZA_PRAYERS.indexOf(prayer) === -1) return;
      const q = qazaData();
      if (q.recent[prayer] >= QAZA_COUNT_MAX) { toast('Count is at its limit'); return; }
+     const day = qazaNextMissedDay(q, prayer);
+     if (!day) { toast('No earlier uncounted day left to add for ' + prayer); return; }
      pushUndo('Qaza missed: ' + prayer);     q.recent[prayer] += 1;
-     qazaRememberDay(prayer, localDateStamp());
-     logQaza({ prayer, kind: 'missed', bucket: 'recent', amount: 1 });     if (save()) toast('+1 ' + prayer + ' added to recent qaza · ' + qazaCountText(prayer), { label: 'Undo', fn: undoLast });
+     if (!qazaRememberDay(prayer, day)) { q.recent[prayer] -= 1; return; }
+     logQaza({ prayer, kind: 'missed', bucket: 'recent', amount: 1, date: day + 'T23:59' });     if (save()) toast('+1 ' + prayer + ' added for ' + qazaDayLabel(day) + ' · ' + qazaCountText(prayer), { label: 'Undo', fn: undoLast });
    }
 
    /** Pay back N of a prayer, LIFO: eats recent first, then backlog.
@@ -3904,7 +4043,10 @@
      let fromRecent = Math.min(want, q.recent[prayer] || 0);
      let fromBacklog = Math.min(want - fromRecent, q.backlog[prayer] || 0);
      const paid = fromRecent + fromBacklog;     if (paid <= 0) return 0;     q.recent[prayer] -= fromRecent;
-     // Repaid recent misses stop showing on the day list, newest first —
+     // Repaid recent misses stop showing on the day list, newest first
+     // (the list is kept newest-first by qazaNormalizeRecentDays and
+     // qazaRememberDay, so splicing the front repays the LAST missed
+     // day first, never the oldest outstanding one) —
      // exactly the order they were paid in. The drop happens here in one
      // splice, without re-entering qazaData: the level-trim inside it must
      // never run between the count decrement and the day drop, or a day
@@ -3988,46 +4130,136 @@
      const tile = document.querySelector('.qaza-tile[data-arg="' + prayer + '"]');
      if (tile) tile.focus();
    }
-   /** End-of-day rollup. Any daily entry strictly older than today has its
-    *  UNticked prayers added to recent qaza, then the entry is removed. Also
-    *  prunes entries older than the keep-window. Idempotent — safe to call on
-    *  every init and after each save. Returns true when something changed. */
+   /** End-of-day rollup — now complete for EVERY past day, not just days
+    *  with a checklist entry. Pass 1 rolls each daily entry older than
+    *  today (at any age; entries are never pruned before rolling) and
+    *  counts its UNticked prayers. Pass 2 catches up days with no entry
+    *  at all — app not opened that day, or opened but nothing ticked —
+    *  by walking the rollupThrough watermark (last fully-processed day)
+    *  up to yesterday and counting all six prayers missed per unseen
+    *  day (Witr only from witrFrom). Without pass 2 those days were
+    *  lost silently and forever, which read as "sometimes yesterday's
+    *  prayers become qaza and sometimes they don't". Idempotent — safe
+    *  to call on init, after every save, and on refocus. Returns true
+    *  when something changed (including a watermark migration/advance,
+    *  so callers persist it). */
    function maybeRollupDailyQaza() {
      const q = qazaData();
      const today = localDateStamp();
+     const yesterday = qazaShiftDay(today, -1);
      let changed = false;
 
-     // Prune anything older than the keep window (silently, these have already
-     // been rolled up and are kept only as a "diary" window for back-fill).
-     const cutoff = (() => {
-       const d = new Date();
-       d.setDate(d.getDate() - QAZA_DAILY_KEEP_DAYS);
-       return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
-     })();
+     // Watermark migration (pre-watermark data / fresh install): start
+     // at yesterday. Pending checklist entries still roll in pass 1
+     // below whatever their date; only unseen days before this upgrade
+     // are left uncounted, rather than materialising months of phantom
+     // qaza over history the old build deliberately skipped. Marked
+     // changed so init persists it: otherwise tomorrow's first boot
+     // would migrate to ITS yesterday and skip today-as-yesterday.
+     if (!QAZA_DAY_RE.test(String(q.rollupThrough || ''))) {
+       q.rollupThrough = yesterday;
+       changed = true;
+     }
 
-     for (const date of Object.keys(q.daily)) {
-       if (date < cutoff) { delete q.daily[date]; changed = true; continue; }
+     // Pass 1 — checklist entries, oldest first (log reads
+     // chronologically; insertion keeps lists newest-first regardless
+     // of key order). No age cutoff: an entry is proof the day was
+     // seen and partly ticked, however long ago the app next opens.
+     const handled = new Set();
+     for (const date of Object.keys(q.daily).sort()) {
+       if (!QAZA_DAY_RE.test(date)) { delete q.daily[date]; changed = true; continue; }
        if (date >= today) continue;   // today or (shouldn't happen) future
        const prayed = Array.isArray(q.daily[date]) ? q.daily[date] : [];
-       let missed = 0;       for (const p of QAZA_PRAYERS) {
+       for (const p of QAZA_PRAYERS) {
          if (prayed.indexOf(p) !== -1) continue;
          // Witr only counts from its start date: the stored days written
          // before the Witr tile existed never had that tile, and charging
          // them would invent old qaza out of nothing.
          if (p === 'Witr' && date < q.witrFrom) continue;
-         q.recent[p] = Math.min(QAZA_COUNT_MAX, (q.recent[p] || 0) + 1);
+         if ((q.recent[p] || 0) >= QAZA_COUNT_MAX) continue;
+         // Already counted for this date (a manual tap pinned it there
+         // first) — a prayer is missed at most once a day, so the rollup
+         // must not add a second entry for the same date.
+         if (Array.isArray(q.recentDays[p]) && q.recentDays[p].indexOf(date) !== -1) continue;
+         q.recent[p] = (q.recent[p] || 0) + 1;
          // The rolled-up day is remembered by date — this is what the
          // "which day was it missed on" card under the daily tracker reads.
-         qazaRememberDay(p, date);
+         if (!qazaRememberDay(p, date)) { q.recent[p] -= 1; continue; }
          logQaza({
            prayer: p, kind: 'missed', bucket: 'recent', amount: 1,
            date: date + 'T23:59', note: 'auto rolled from daily tracker'
          });
-         missed++;
        }       delete q.daily[date];
+       handled.add(date);
+       changed = true;
+     }
+
+     // Pass 2 — unseen days after the watermark, up to yesterday. Runs
+     // only when yesterday is ahead of the watermark, so a device clock
+     // moved backwards (watermark in the future) counts nothing and
+     // never regresses the watermark. Batched per prayer (one merge,
+     // one summary log line) so a long gap — months of unseen days —
+     // stays a short walk, not thousands of normalize passes.
+     if (yesterday > q.rollupThrough) {
+       const countedSets = Object.create(null);
+       const addedByPrayer = Object.create(null);
+       let cursor = qazaShiftDay(q.rollupThrough, 1);
+       let steps = 0;
+       while (cursor && cursor <= yesterday && steps++ < 100000) {
+         if (!handled.has(cursor)) {
+           for (const p of QAZA_PRAYERS) {
+             if (p === 'Witr' && cursor < q.witrFrom) continue;
+             if ((q.recent[p] || 0) >= QAZA_COUNT_MAX) continue;
+             if (!countedSets[p]) {
+               countedSets[p] = new Set(Array.isArray(q.recentDays[p]) ? q.recentDays[p] : []);
+             }
+             if (countedSets[p].has(cursor)) continue;
+             countedSets[p].add(cursor);
+             q.recent[p] = (q.recent[p] || 0) + 1;
+             if (!addedByPrayer[p]) addedByPrayer[p] = [];
+             addedByPrayer[p].push(cursor);
+           }
+         }
+         cursor = qazaShiftDay(cursor, 1);
+       }
+       for (const p of QAZA_PRAYERS) {
+         const added = addedByPrayer[p];
+         if (!added || !added.length) continue;
+         const merged = Array.from(new Set(
+           (Array.isArray(q.recentDays[p]) ? q.recentDays[p] : []).concat(added)
+         )).sort().reverse();
+         q.recentDays[p] = merged.slice(0, QAZA_DAYS_MAX);
+         logQaza({
+           prayer: p, kind: 'missed', bucket: 'recent', amount: added.length,
+           date: yesterday + 'T23:59',
+           note: 'auto catch-up: ' + added.length + ' day(s) with no checklist (app not opened that day)'
+         });
+       }
+       // Advance to yesterday — or, if the safety bound ever tripped on
+       // an absurd gap, only as far as actually processed, so the next
+       // call resumes instead of rescanning from the same place.
+       q.rollupThrough = (cursor && cursor <= yesterday) ? qazaShiftDay(cursor, -1) : yesterday;
        changed = true;
      }
      return changed;
+   }
+
+   /* Day-boundary check for a page that stayed alive across midnight
+    *  (PWA resumed from memory: init does not re-run, and no save may
+    *  happen for a while). Fires on focus/visibility/pageshow. The
+    *  date guard makes repeat events on the same day a no-op, so the
+    *  rollup — and the re-render that goes with a change — happens at
+    *  most once per day boundary, never mid-typing on an ordinary
+    *  app switch. */
+   let lastQazaDayCheck = '';
+   function qazaDayRolloverCheck() {
+     const today = localDateStamp();
+     if (today === lastQazaDayCheck) return;
+     lastQazaDayCheck = today;
+     if (maybeRollupDailyQaza()) {
+       try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (err) { /* next save persists */ }
+       renderAll();
+     }
    }
    function qazaCountText(prayer) {
      const q = qazaData();
@@ -4038,13 +4270,26 @@
 
    /** Remember which day a recent miss belongs to: per prayer, a newest-first
     *  list of calendar days. Payback is LIFO — the newest miss is repaid
-    *  first — so the list always stays level with the count above it. */
+    *  first — so the list always stays level with the count above it.
+    *  Returns false (and changes nothing) when the day is unusable or the
+    *  prayer is already counted on it: one miss per prayer per day, so a
+    *  manual tap plus the daily rollup can never stack two entries on the
+    *  same date. Callers increment the count only on true. The day is
+    *  inserted at its sorted position rather than blindly unshifted, so
+    *  the newest-first order payback relies on holds however the misses
+    *  arrived (a back-fill for the day before yesterday must land behind
+    *  yesterday's entry, not in front of it). */
    function qazaRememberDay(prayer, day) {
+     if (QAZA_PRAYERS.indexOf(prayer) === -1 || typeof day !== 'string' || !QAZA_DAY_RE.test(day)) return false;
      const q = qazaData();
      if (!Array.isArray(q.recentDays[prayer])) q.recentDays[prayer] = [];
      const arr = q.recentDays[prayer];
-     arr.unshift(day);
+     if (arr.indexOf(day) !== -1) return false;
+     let i = 0;
+     while (i < arr.length && arr[i] > day) i++;
+     arr.splice(i, 0, day);
      if (arr.length > QAZA_DAYS_MAX) arr.length = QAZA_DAYS_MAX;
+     return true;
    }
 
    /** Drop the newest remembered day for a prayer. Quietly does nothing when
@@ -4128,7 +4373,7 @@
              h('span', { class: 'qaza-day-date' },
                dt.toLocaleDateString('en-US', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })),
              h('span', { class: 'qaza-day-prayers' },
-               names.join(', ') + (byDate[d].length > 1 ? ' (' + byDate[d].length + ')' : ''))));
+               names.join(', ') + (names.length > 1 ? ' (' + names.length + ')' : ''))));
          }
          if (dates.length > shown.length) {
            kids.push(h('div', { class: 'field-hint' },
@@ -4206,7 +4451,7 @@
                type: 'button',
                class: 'btn-mini danger',
                dataset: { act: 'qaza-miss', arg: p },
-               title: 'Manually add a missed prayer'
+               title: 'Add a missed prayer for the most recent day not already counted (yesterday first — never today; today uses the checklist above)'
              }, '+ Missed'),
              h('button', {
                type: 'button',
@@ -6837,6 +7082,15 @@
        renderAll();
        toast(loaded.notice || 'Updated from another tab');
      });
+
+     // A page left open (or kept in memory by the OS) across midnight
+     // never re-runs init. On the next refocus/resume, roll yesterday
+     // into qaza right away instead of waiting for a reload or an edit
+     // that may not come — previously that day simply looked uncounted
+     // until the app happened to reload. Date-guarded inside.
+     document.addEventListener('visibilitychange', () => { if (!document.hidden) qazaDayRolloverCheck(); });
+     window.addEventListener('focus', qazaDayRolloverCheck);
+     window.addEventListener('pageshow', qazaDayRolloverCheck);
    
      // back / forward between tabs
      window.addEventListener('hashchange', () => showTab(tabFromHash(), { silent: true }));
@@ -6916,7 +7170,24 @@
    
    async function recoverFromStaleAssets(reason) {
      if (reloading) return;
+     // NEVER purge while offline in practice. `navigator.onLine` only
+     // says an interface is up (wifi associated with no internet still
+     // reads true), so probe with a real fetch before touching the
+     // caches. If the probe fails, abort: this visit keeps running on
+     // the files already loaded (at worst a stale mix) instead of
+     // wiping every cache and reloading into the service worker's
+     // "Offline and no cached copy is available" dead end. The next
+     // online visit re-detects the mismatch and recovers then.
+     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
      reloading = true;
+     try {
+       const probe = await fetch('index.html', { cache: 'reload' });
+       if (!probe || !probe.ok) throw new Error('probe status ' + (probe && probe.status));
+     } catch (err) {
+       reloading = false;
+       console.warn('Skipping stale-file recovery while offline:', reason);
+       return;
+     }
    
      // Say something, because a blank reload gives no clue what is happening.
      const banner = h('div', { class: 'stale-banner' },
@@ -6932,12 +7203,13 @@
        }
      } catch (err) { /* nothing more we can do */ }
    
-     try {
-       if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
-         const regs = await navigator.serviceWorker.getRegistrations();
-         await Promise.all(regs.map((r) => r.unregister()));
-       }
-     } catch (err) { /* ignore */ }
+     // The service worker stays REGISTERED on purpose. It used to be
+     // unregistered here to force a fresh script, but that only widened
+     // the window with no worker at all (and no offline fallback) if
+     // the reload or the re-registration hiccuped. The purged caches
+     // are refilled by the reload itself — navigations and app files
+     // are network-first and re-cache their responses — and boot
+     // re-registers on every visit, picking up any newer worker then.
    
      clearRecoveryFlag();
      location.reload();
@@ -7110,6 +7382,18 @@
      }
    
      if ('serviceWorker' in navigator && window.isSecureContext) {
+       // Ask the browser to exempt this origin's storage (Cache Storage
+       // holding the offline app shell, and localStorage holding the
+       // data) from automatic eviction under storage pressure — the
+       // other way an offline-capable install silently loses its shell.
+       // Granted quietly for engaged installed PWAs on Chromium and
+       // declined harmlessly elsewhere (e.g. iOS Safari); best-effort.
+       try {
+         if (navigator.storage && typeof navigator.storage.persist === 'function') {
+           const p = navigator.storage.persist();
+           if (p && typeof p.catch === 'function') p.catch(() => {});
+         }
+       } catch (err) { /* storage protection is best-effort only */ }
        navigator.serviceWorker.register('service-worker.js').catch((err) => console.warn('Service worker registration failed:', err));
      }
    

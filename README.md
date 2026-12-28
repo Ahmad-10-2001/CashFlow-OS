@@ -39,7 +39,13 @@ account later; the old balance-side movement is then corrected at the same time.
 
 **Qaza** — A namaz tracker. The five daily farz prayers plus Witr each have a
 checkbox card called "Today's Prayers"; a prayer left unticked by day's end is
-rolled up into recent qaza automatically at night. Recent (new) and backlog
+rolled up into recent qaza automatically at night. The rollup is complete for
+every past day, not just days with a checklist: a day the app wasn't opened
+(or was opened but nothing ticked) counts all six prayers missed once the app
+next opens, tracked by a processed-through watermark — however long the gap,
+with no age limit on checklist entries either. (Data from before the
+watermark existed migrates with amnesty: only pending checklists roll, old
+unseen gaps are not retro-counted.) Recent (new) and backlog
 (old) qaza are counted separately, and paying back eats recent first, the newest
 miss first. A card under the daily tracker — "Which Day Was Missed" — remembers
 the date and the day of the week every recent miss belongs to, so a missed
@@ -165,10 +171,16 @@ the same timers and notes with no extra setup.
 ### Qaza remembers the day, not just the count
 
 Recent qaza is more than a number: every miss carries the calendar day it
-belongs to (a rolled-up miss carries the day it was skipped, a manual tap
-carries today). The day list is kept newest-first per prayer, which matches how
-payback works — the newest miss is repaid first — so the list always stays level
-with the count, and Undo walks the day memory back along with the count.
+belongs to. A rolled-up miss carries the day it was skipped; a manual
+"+ Missed" tap carries the most recent past day that prayer is not already
+counted on — yesterday first, then the day before — never today (today is
+the daily checklist's job) and never twice on the same date, since a prayer
+occurs once a day (a day holds at most 5 farz misses, 6 with Witr). The day
+list is kept newest-first per prayer, which matches how payback works — the
+newest miss is repaid first — so the list always stays level with the count,
+and Undo walks the day memory back along with the count. Data written by an
+older build that stacked repeated taps on one date is repaired on load: the
+surplus marks are spread over the preceding free days, count kept.
 
 Witr joined this tracker later than the five farz prayers, so it remembers the
 day it started being counted. Daily entries written before the Witr checkbox
@@ -297,7 +309,7 @@ shopping[]       id, name, qty, note, checked, createdAt, checkedAt,
 budgets          { "2026-09": { Food: 10000 } }      per month
 categories[]     user-editable strings
 settings         { budgetOffset: { Food: true }, lastAccountId,
-                   qaza: { backlog, recent, recentDays, daily, log, witrFrom } }
+                   qaza: { backlog, recent, recentDays, daily, log, witrFrom, rollupThrough } }
 closedPeriods[]  archived "YYYY-MM" months
 ```
 

@@ -9,7 +9,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="CashFlow OS">
   <meta name="theme-color" content="#111111">
-  <meta name="app-build" content="v54">
+  <meta name="app-build" content="v57">
   <!-- The tab list this markup provides. script.js compares it against the TABS
        it knows about; a mismatch means the page is running an older script and
        would otherwise show a missing tab and an unfilled dropdown. -->
@@ -504,6 +504,7 @@
       <p class="card-subtitle" id="qazaTodayStatus">Tap the prayers you've offered on time.</p>
       <div id="qazaDaily" class="qaza-grid" role="group" aria-label="Daily prayer checklist"></div>
       <p class="card-subtitle" style="margin-top:10px; font-size:12px">        Note: any prayer left unticked by day's end automatically moves to recent qaza.
+        A day the app wasn't opened at all counts the same way — all six prayers — once the app next opens.
       </p>
     </section>
 
@@ -525,6 +526,8 @@
       <p class="card-subtitle" style="margin-bottom:12px">
         Each prayer has two counters — recent (new) and backlog (old).
         Use “Prayed 1” / “Prayed N” to repay; use “Set backlog” to enter your initial count.
+        “+ Missed” adds the most recent day that prayer is not already counted on
+        (yesterday first, then the day before) — never today, since today's checklist above handles today.
       </p>
       <div id="qazaList"></div>
     </section>
